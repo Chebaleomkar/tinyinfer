@@ -1,4 +1,6 @@
-# C++ LLM inference from scratch
+# tinyinfer
+
+C++ LLM inference from scratch.
 
 A GPT-2 and LLaMA inference engine written from scratch:
 
