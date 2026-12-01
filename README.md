@@ -51,8 +51,12 @@ Debug and tuning switches:
 
 ## Correctness gates that were run
 
-- **GPT-2 fp32**: greedy tokens equal HF `generate` 32/32 on all 3 prompts, at every
-  milestone and at 1 and 6 threads. The C++ tokenizer's prompt ids equal HF's.
+- **GPT-2 fp32**: greedy tokens equal HF `generate` 32/32 on all 3 prompts on:
+  - the baseline (1 thread);
+  - Milestones 1 and 2 (1 and 6 threads);
+  - the final code after the LLaMA refactor (1 and 6 threads, `results/final_gpt2_*`).
+
+  The C++ tokenizer's prompt ids equal HF's.
 - **GPT-2 int8**: first token equals fp32 on all 3 prompts. Identical-prefix match is
   78/96 tokens (29, 17 and 32).
 - **tiny-random-LlamaForCausalLM**: exact 32/32 on all 3 prompts in fp32 and in int8.
