@@ -170,3 +170,88 @@ The fp32 rows were re-measured in the same session as the int8 rows.
    tied LM head (154 MB per token) takes 57% of decode time and the int8 matvecs take 35%.
    The int8 matvec reaches about 35 GB/s at 6 threads, close to this laptop's DRAM limit.
    Quantizing the LM head would be the next decode win. It was out of scope by spec.
+
+## Milestone 3: LLaMA architecture
+
+Added in `main.cpp` (`class Llama`, next to the untouched `class Gpt2`):
+
+- RMSNorm;
+- RoPE with HF's rotate_half pairing (i, i + d/2) and fp32 tables precomputed at load;
+- SwiGLU MLP;
+- separate q/k/v/o projections with no biases;
+- grouped-query attention, with the KV cache sized to `n_kv_heads`;
+- untied `lm_head`.
+
+`config.json`'s `model_type` selects the architecture. HF `[out, in]` Linear weights are
+transposed to `[in, out]` at load, so the Milestone 1 and 2 kernels (fp32 GEMM and matvec,
+int8 blocked matvec and GEMM) are reused unchanged. The fp32 LLaMA path in the C++ engine
+needs no PyTorch: bf16 safetensors are widened to fp32 by the loader.
+
+**Tokenizer decision: SentencePiece encoding is deferred.** The benchmark passes ids from
+the HF tokenizer (`--ids`). Reasons:
+
+- tokenization is not on the timed path;
+- TinyLlama's tokenizer is SentencePiece BPE with byte fallback, a dummy-prefix rule and a
+  protobuf model file, and a subtle bug there would look like a model bug.
+
+Decoding (id to text) is implemented by reading `tokenizer.json` with `json.hpp`.
+
+### Gate 1: exact greedy match on hf-internal-testing/tiny-random-LlamaForCausalLM: PASS
+
+The model has hidden 16, 4 heads of dim 4, 2 layers and vocab 32000. It has no GQA
+(kv heads = heads). The outputs are not degenerate: 24, 25 and 27 distinct tokens out of 32.
+`debug_compare.py` (the `DEBUG_LAYER` trace against HF `output_hidden_states`) shows
+layer 0 within 4.5e-07 of HF.
+
+| run | threads | prompt tok | TTFT C++ ms | TTFT torch ms | decode C++ tok/s | decode torch tok/s | match vs HF |
+|---|---|---|---|---|---|---|---|
+| m3_tiny_fp32 | 1 | 7 | 0.1 | - | 10047.2 | - | 32/32 |
+| m3_tiny_fp32 | 1 | 45 | 0.3 | - | 9598.9 | - | 32/32 |
+| m3_tiny_fp32 | 1 | 151 | 1.1 | - | 9572.4 | - | 32/32 |
+| m3_tiny_int8 | 1 | 7 | 0.1 | - | 11077.8 | - | 32/32 |
+| m3_tiny_int8 | 1 | 45 | 0.2 | - | 10395.4 | - | 32/32 |
+| m3_tiny_int8 | 1 | 151 | 1.1 | - | 10017.5 | - | 32/32 |
+
+### TinyLlama-1.1B-Chat-v1.0 (22 layers, 32 q heads / 4 kv heads, bf16 checkpoint)
+
+- **C++ fp32 matches HF exactly: 32/32 on all 3 prompts at 1 and 6 threads.** This is the
+  check that exercises GQA, since the tiny model has none. `debug_compare.py` agrees with HF
+  to within 3.5e-06 on the first 6 values of the residual stream through layer 20.
+- **C++ int8 vs HF fp32:**
+  - first token matches on all 3 prompts;
+  - identical prefix of 32, 18 and 16 tokens;
+  - positional match 81/96.
+
+  The 151-token prompt differs by a single word, "store, access, and share data" (fp32) versus
+  "store, process, and share data" (int8), and is otherwise identical.
+- Memory: int8 projections 925.5 MB versus 3696.0 MB in fp32. Process RSS after load is
+  1542.8 MB versus 4313.6 MB.
+
+Comparisons below: **C++ int8 vs PyTorch fp32** (the requested comparison) and **C++ fp32 vs
+PyTorch fp32** (same precision). Both engines get the same thread count and the same pinned
+cores. Prompt token counts include BOS.
+
+| run | threads | prompt tok | TTFT C++ ms | TTFT torch ms | decode C++ tok/s | decode torch tok/s | match vs HF |
+|---|---|---|---|---|---|---|---|
+| m3_tinyllama_int8_t1 | 1 | 7 | 301.8 | 896.7 | 11.3 | 5.8 | 32/32 |
+| m3_tinyllama_int8_t1 | 1 | 45 | 1164.5 | 1975.3 | 8.9 | 6.2 | 18/32 |
+| m3_tinyllama_int8_t1 | 1 | 151 | 2923.3 | 4559.2 | 11.7 | 6.3 | 31/32 |
+| m3_tinyllama_fp32_t1 | 1 | 7 | 612.8 | 828.2 | 5.1 | 6.3 | 32/32 |
+| m3_tinyllama_fp32_t1 | 1 | 45 | 1290.2 | 1913.0 | 5.1 | 6.3 | 32/32 |
+| m3_tinyllama_fp32_t1 | 1 | 151 | 3304.2 | 4561.8 | 5.0 | 6.2 | 32/32 |
+| m3_tinyllama_int8_t6 | 6 | 7 | 78.3 | 623.2 | 31.2 | 6.3 | 32/32 |
+| m3_tinyllama_int8_t6 | 6 | 45 | 247.6 | 755.0 | 31.0 | 6.4 | 18/32 |
+| m3_tinyllama_int8_t6 | 6 | 151 | 744.5 | 1323.4 | 30.8 | 6.3 | 31/32 |
+| m3_tinyllama_fp32_t6 | 6 | 7 | 225.2 | 582.8 | 8.0 | 6.5 | 32/32 |
+| m3_tinyllama_fp32_t6 | 6 | 45 | 356.5 | 733.8 | 7.6 | 6.3 | 32/32 |
+| m3_tinyllama_fp32_t6 | 6 | 151 | 868.2 | 1367.3 | 7.6 | 6.3 | 32/32 |
+
+Notes:
+
+- **Decode.** At 6 threads, C++ int8 decode (30.8–31.2 tok/s) reads about 0.93 GB of int8
+  projections plus the 0.26 GB fp32 `lm_head` per token, about 37 GB/s. That is this
+  laptop's DRAM limit.
+- **C++ fp32 decode at 1 thread is slower than PyTorch** (5.0–5.1 vs 6.2–6.3 tok/s). The
+  fp32 matvec is still the original k-n loop. Milestone 2 only rewrote the int8 path.
+- **Noise.** The int8 1-thread decode on the 45-token prompt (8.9 tok/s) is below the other
+  two prompts (11.3 and 11.7). It was not re-measured, and the number is reported as it came.

@@ -736,6 +736,260 @@ private:
     }
 };
 
+// ---------------------------------------------------------------- LLaMA
+// RMSNorm, RoPE, SwiGLU, separate q/k/v/o without biases, grouped-query attention, untied
+// head. Shares the kernels above; the GPT-2 class is untouched.
+static void rmsnorm(float* out, const float* x, const float* w, int M, int C, float eps) {
+    for (int m = 0; m < M; ++m) {
+        const float* xr = x + (size_t)m * C;
+        float* o = out + (size_t)m * C;
+        float ss = 0;
+        for (int i = 0; i < C; ++i) ss += xr[i] * xr[i];
+        const float inv = 1.0f / std::sqrt(ss / C + eps);
+        for (int i = 0; i < C; ++i) o[i] = w[i] * (xr[i] * inv);
+    }
+}
+
+// g = silu(g) * u, where silu(x) = x * sigmoid(x).
+static void silu_mul(float* g, const float* u, size_t n) {
+    const size_t chunk = 4096;
+    parallel_for((int)((n + chunk - 1) / chunk), [&](int t) {
+        for (size_t i = (size_t)t * chunk, e = std::min(n, i + chunk); i < e; ++i)
+            g[i] = g[i] / (1.0f + std::exp(-g[i])) * u[i];
+    });
+}
+
+struct LlamaConfig {
+    int n_layer = 0, n_head = 0, n_kv_head = 0, dim = 0, hidden = 0, head_dim = 0, vocab = 0, n_ctx = 0;
+    float eps = 1e-6f, rope_theta = 10000.0f;
+    bool tied = false;
+};
+
+struct LlamaLayer {
+    std::vector<float> attn_norm, ffn_norm;
+    Weight wq, wk, wv, wo, w_gate, w_up, w_down;  // [in, out], fp32 or int8
+    std::vector<float> k_cache, v_cache;          // [n_ctx, n_kv_head * head_dim]
+};
+
+class Llama {
+public:
+    LlamaConfig cfg;
+    bool int8 = false;
+    size_t proj_bytes = 0;
+
+    void load(const std::string& dir, int max_ctx) {
+        std::ifstream cf(dir + "/config.json");
+        std::stringstream ss; ss << cf.rdbuf();
+        json::Value c = json::parse(ss.str());
+        cfg.dim = (int)c["hidden_size"].as_int();
+        cfg.hidden = (int)c["intermediate_size"].as_int();
+        cfg.n_layer = (int)c["num_hidden_layers"].as_int();
+        cfg.n_head = (int)c["num_attention_heads"].as_int();
+        cfg.n_kv_head = c.has("num_key_value_heads") && !c["num_key_value_heads"].is_null() ? (int)c["num_key_value_heads"].as_int() : cfg.n_head;
+        cfg.head_dim = c.has("head_dim") && !c["head_dim"].is_null() ? (int)c["head_dim"].as_int() : cfg.dim / cfg.n_head;
+        cfg.vocab = (int)c["vocab_size"].as_int();
+        cfg.n_ctx = std::min(max_ctx, (int)c["max_position_embeddings"].as_int());
+        if (c.has("rms_norm_eps")) cfg.eps = (float)c["rms_norm_eps"].as_num();
+        if (c.has("rope_theta")) cfg.rope_theta = (float)c["rope_theta"].as_num();
+        if (c.has("tie_word_embeddings")) cfg.tied = c["tie_word_embeddings"].b;
+        if (c.has("rope_scaling") && !c["rope_scaling"].is_null()) throw std::runtime_error("rope_scaling is not supported");
+        if (cfg.n_head % cfg.n_kv_head) throw std::runtime_error("n_head must be a multiple of n_kv_head");
+
+        SafeTensors st(dir + "/model.safetensors");
+        embed_ = st.load("model.embed_tokens.weight");
+        norm_ = st.load("model.norm.weight");
+        if (!cfg.tied) lm_head_ = st.load("lm_head.weight");  // [vocab, dim]: one row per token
+        const int kvd = cfg.n_kv_head * cfg.head_dim;
+        layers_.resize(cfg.n_layer);
+        for (int l = 0; l < cfg.n_layer; ++l) {
+            const std::string p = "model.layers." + std::to_string(l) + ".";
+            LlamaLayer& L = layers_[l];
+            L.attn_norm = st.load(p + "input_layernorm.weight");
+            L.ffn_norm = st.load(p + "post_attention_layernorm.weight");
+            L.wq = load_wT(st, p + "self_attn.q_proj.weight");
+            L.wk = load_wT(st, p + "self_attn.k_proj.weight");
+            L.wv = load_wT(st, p + "self_attn.v_proj.weight");
+            L.wo = load_wT(st, p + "self_attn.o_proj.weight");
+            L.w_gate = load_wT(st, p + "mlp.gate_proj.weight");
+            L.w_up = load_wT(st, p + "mlp.up_proj.weight");
+            L.w_down = load_wT(st, p + "mlp.down_proj.weight");
+            L.k_cache.assign((size_t)cfg.n_ctx * kvd, 0.0f);
+            L.v_cache.assign((size_t)cfg.n_ctx * kvd, 0.0f);
+        }
+        std::vector<float>().swap(scratch_);
+        std::vector<float>().swap(scratch_t_);
+
+        // RoPE tables, computed in fp32 the way HF does: inv_freq[i] = 1 / theta^(2i/d),
+        // angle = pos * inv_freq[i]; dimension i is rotated together with i + d/2.
+        const int half = cfg.head_dim / 2;
+        rope_cos_.resize((size_t)cfg.n_ctx * half);
+        rope_sin_.resize((size_t)cfg.n_ctx * half);
+        for (int i = 0; i < half; ++i) {
+            const float inv_freq = 1.0f / std::pow(cfg.rope_theta, (float)(2 * i) / (float)cfg.head_dim);
+            for (int pos = 0; pos < cfg.n_ctx; ++pos) {
+                const float a = (float)pos * inv_freq;
+                rope_cos_[(size_t)pos * half + i] = std::cos(a);
+                rope_sin_[(size_t)pos * half + i] = std::sin(a);
+            }
+        }
+        logits_.resize(cfg.vocab);
+        debug_layer_ = env_int("DEBUG_LAYER", -2);
+        debug_attn_ = env_int("DEBUG_ATTN", -2);
+    }
+
+    void reset() { pos_ = 0; }
+
+    int forward(const int* toks, int S) {
+        const int C = cfg.dim, H = cfg.n_head, KVH = cfg.n_kv_head, hd = cfg.head_dim, I = cfg.hidden;
+        const int qd = H * hd, kvd = KVH * hd, group = H / KVH, half = hd / 2;
+        if (pos_ + S > cfg.n_ctx) throw std::runtime_error("context overflow");
+        ensure(S);
+        float* x = x_.data();
+        for (int s = 0; s < S; ++s)
+            std::memcpy(x + (size_t)s * C, &embed_[(size_t)toks[s] * C], sizeof(float) * C);
+
+        const float scale = 1.0f / std::sqrt((float)hd);
+        for (int l = 0; l < cfg.n_layer; ++l) {
+            LlamaLayer& L = layers_[l];
+            rmsnorm(xn_.data(), x, L.attn_norm.data(), S, C, cfg.eps);
+            linear(q_.data(), xn_.data(), L.wq, nullptr, S);
+            linear(k_.data(), xn_.data(), L.wk, nullptr, S);
+            linear(v_.data(), xn_.data(), L.wv, nullptr, S);
+            for (int s = 0; s < S; ++s) {
+                const float* cs = &rope_cos_[(size_t)(pos_ + s) * half];
+                const float* sn = &rope_sin_[(size_t)(pos_ + s) * half];
+                rope(&q_[(size_t)s * qd], H, hd, cs, sn);
+                rope(&k_[(size_t)s * kvd], KVH, hd, cs, sn);
+            }
+            std::memcpy(&L.k_cache[(size_t)pos_ * kvd], k_.data(), sizeof(float) * S * kvd);
+            std::memcpy(&L.v_cache[(size_t)pos_ * kvd], v_.data(), sizeof(float) * S * kvd);
+
+            { ProfScope ps(P_ATTN); parallel_for(S * H, [&](int task) {
+                const int s = task / H, h = task % H, kvh = h / group;  // GQA: `group` q heads share one kv head
+                const int T = pos_ + s + 1;
+                thread_local std::vector<float> scores;
+                if ((int)scores.size() < cfg.n_ctx) scores.resize(cfg.n_ctx);
+                const float* q = &q_[(size_t)s * qd + h * hd];
+                float* sc = scores.data();
+                float mx = -INFINITY;
+                for (int t = 0; t < T; ++t) {
+                    sc[t] = dot(q, &L.k_cache[(size_t)t * kvd + kvh * hd], hd) * scale;
+                    mx = std::max(mx, sc[t]);
+                }
+                float sum = 0;
+                for (int t = 0; t < T; ++t) { sc[t] = std::exp(sc[t] - mx); sum += sc[t]; }
+                const float inv = 1.0f / sum;
+                float* o = &att_[(size_t)s * qd + h * hd];
+                std::fill(o, o + hd, 0.0f);
+                for (int t = 0; t < T; ++t) {
+                    const float p = sc[t] * inv;
+                    sc[t] = p;
+                    const float* v = &L.v_cache[(size_t)t * kvd + kvh * hd];
+                    for (int i = 0; i < hd; ++i) o[i] += p * v[i];
+                }
+                if (debug_attn_ == l && h == 0 && s == S - 1) dump_vec("ATTN", l, sc, T);
+            }); }
+            linear(tmp_.data(), att_.data(), L.wo, nullptr, S);
+            for (size_t i = 0; i < (size_t)S * C; ++i) x[i] += tmp_[i];
+
+            rmsnorm(xn_.data(), x, L.ffn_norm.data(), S, C, cfg.eps);
+            linear(g_.data(), xn_.data(), L.w_gate, nullptr, S);
+            linear(u_.data(), xn_.data(), L.w_up, nullptr, S);
+            { ProfScope ps(P_GELU); silu_mul(g_.data(), u_.data(), (size_t)S * I); }
+            linear(tmp_.data(), g_.data(), L.w_down, nullptr, S);
+            for (size_t i = 0; i < (size_t)S * C; ++i) x[i] += tmp_[i];
+
+            if (debug_layer_ == -1 || debug_layer_ == l) dump_vec("LAYER", l, x + (size_t)(S - 1) * C, C);
+        }
+        rmsnorm(xn_.data(), x + (size_t)(S - 1) * C, norm_.data(), 1, C, cfg.eps);
+        ProfScope ps_lm(P_LMHEAD);
+        const std::vector<float>& head = cfg.tied ? embed_ : lm_head_;
+        const int vchunk = 1024;
+        parallel_for(ceil_div(cfg.vocab, vchunk), [&](int t) {
+            for (int v = t * vchunk, e = std::min(cfg.vocab, v + vchunk); v < e; ++v)
+                logits_[v] = dot(xn_.data(), &head[(size_t)v * C], C);
+        });
+        if (debug_layer_ != -2) dump_vec("LOGITS", -1, logits_.data(), cfg.vocab);
+        pos_ += S;
+        return argmax(logits_.data(), cfg.vocab);
+    }
+
+private:
+    std::vector<float> embed_, norm_, lm_head_, rope_cos_, rope_sin_, scratch_, scratch_t_;
+    std::vector<LlamaLayer> layers_;
+    std::vector<float> x_, xn_, q_, k_, v_, att_, tmp_, g_, u_, logits_;
+    int pos_ = 0, cap_ = 0, debug_layer_ = -2, debug_attn_ = -2;
+
+    // HF nn.Linear stores [out, in]; the kernels want [in, out], so transpose at load.
+    Weight load_wT(SafeTensors& st, const std::string& n) {
+        const TensorInfo& t = st.info(n);
+        const int out = (int)t.shape.at(0), in = (int)t.shape.at(1);
+        st.load_into(n, scratch_);
+        scratch_t_.resize((size_t)in * out);
+        for (int o = 0; o < out; ++o)
+            for (int i = 0; i < in; ++i) scratch_t_[(size_t)i * out + o] = scratch_[(size_t)o * in + i];
+        Weight w = make_weight(scratch_t_, in, out, int8);
+        proj_bytes += w.bytes();
+        return w;
+    }
+
+    // HF rotate_half convention: pairs (i, i + hd/2).
+    static void rope(float* v, int n_heads, int hd, const float* cs, const float* sn) {
+        const int half = hd / 2;
+        for (int h = 0; h < n_heads; ++h) {
+            float* p = v + (size_t)h * hd;
+            for (int i = 0; i < half; ++i) {
+                const float a = p[i], b = p[i + half];
+                p[i] = a * cs[i] - b * sn[i];
+                p[i + half] = b * cs[i] + a * sn[i];
+            }
+        }
+    }
+
+    void ensure(int S) {
+        if (S <= cap_) return;
+        const size_t C = cfg.dim, qd = (size_t)cfg.n_head * cfg.head_dim, kvd = (size_t)cfg.n_kv_head * cfg.head_dim, I = cfg.hidden;
+        x_.resize(S * C); xn_.resize(S * C); tmp_.resize(S * C);
+        q_.resize(S * qd); att_.resize(S * qd); k_.resize(S * kvd); v_.resize(S * kvd);
+        g_.resize(S * I); u_.resize(S * I);
+        cap_ = S;
+    }
+};
+
+// Decode-only vocabulary for LLaMA (reads tokenizer.json). Encoding is not implemented:
+// the benchmark passes pre-tokenized ids (see RESULTS.md, Milestone 3).
+class LlamaVocab {
+public:
+    void load(const std::string& dir) {
+        std::ifstream f(dir + "/tokenizer.json", std::ios::binary);
+        if (!f) return;  // decoding is cosmetic; ids are still printed
+        std::stringstream ss; ss << f.rdbuf();
+        json::Value v = json::parse(ss.str());
+        for (auto& kv : v["model"]["vocab"].obj) {
+            const int id = (int)kv.second.as_int();
+            if ((int)pieces_.size() <= id) pieces_.resize(id + 1);
+            pieces_[id] = kv.first;
+        }
+    }
+    std::vector<int> encode(const std::string&) const {
+        throw std::runtime_error("SentencePiece encoding is not implemented; pass --ids");
+    }
+    std::string decode(int id) const {
+        if (id < 0 || id >= (int)pieces_.size()) return "";
+        const std::string& p = pieces_[id];
+        if (p.size() == 6 && p.rfind("<0x", 0) == 0 && p[5] == '>') return std::string(1, (char)std::stoi(p.substr(3, 2), nullptr, 16));
+        std::string out;
+        for (size_t i = 0; i < p.size(); ++i) {
+            if (p.compare(i, 3, "\xE2\x96\x81") == 0) { out += ' '; i += 2; }  // U+2581 marks a space
+            else out += p[i];
+        }
+        return out;
+    }
+
+private:
+    std::vector<std::string> pieces_;
+};
+
 // ---------------------------------------------------------------- gemm micro-benchmark
 // --bench-gemm M,K,N : times naive vs tiled GEMM in one process, interleaved so both see the
 // same CPU clock. Reports GFLOP/s and max abs difference between the two results.
@@ -784,42 +1038,13 @@ static std::vector<int> parse_ids(const std::string& s) {
     return ids;
 }
 
-int main(int argc, char** argv) {
-    std::string model_dir = "models/gpt2", prompt, ids_arg, bench_shape;
-    int n_new = 32, runs = 3, warmup = 1, threads = 1;
-    bool int8 = false;
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        auto next = [&]() -> std::string { if (i + 1 >= argc) throw std::runtime_error("missing value for " + a); return argv[++i]; };
-        if (a == "--model") model_dir = next();
-        else if (a == "--prompt") prompt = next();
-        else if (a == "--ids") ids_arg = next();
-        else if (a == "--n") n_new = std::stoi(next());
-        else if (a == "--runs") runs = std::stoi(next());
-        else if (a == "--warmup") warmup = std::stoi(next());
-        else if (a == "--threads") threads = std::stoi(next());
-        else if (a == "--bench-gemm") bench_shape = next();
-        else if (a == "--int8") int8 = true;
-        else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
-    }
-
-    g_tiles.mc = env_int("TILE_MC", g_tiles.mc);
-    g_tiles.nc = env_int("TILE_NC", g_tiles.nc);
-    g_tiles.kc = env_int("TILE_KC", g_tiles.kc);
-    ThreadPool pool(threads);
-    if (threads > 1) g_pool = &pool;
-    if (!bench_shape.empty()) {
-        std::vector<int> d = parse_ids(bench_shape);
-        return bench_gemm(d.at(0), d.at(1), d.at(2));
-    }
-
+// Greedy generation + timing for any model type (Gpt2 or Llama) and its tokenizer.
+template <class Model, class Tok, class LoadFn>
+static int generate(Model& model, Tok& tok, const std::string&, LoadFn load, const std::string& prompt,
+                    const std::string& ids_arg, int n_new, int runs, int warmup) {
     const double rss0 = rss_mb();
-    Gpt2 model;
-    model.int8 = int8;
-    model.load(model_dir);
+    load();
     const double rss1 = rss_mb();
-    Gpt2Tokenizer tok;
-    tok.load(model_dir);
 
     std::vector<int> ids = ids_arg.empty() ? tok.encode(prompt) : parse_ids(ids_arg);
     std::printf("PROMPT_IDS");
@@ -842,7 +1067,11 @@ int main(int argc, char** argv) {
     std::printf("TOKENS");
     for (int t : out) std::printf(" %d", t);
     std::printf("\nTEXT ");
-    for (int t : out) std::printf("%s", tok.decode(t).c_str());
+    for (int t : out) {
+        std::string piece = tok.decode(t);
+        for (char& ch : piece) if (ch == '\n') ch = ' ';  // keep TEXT on one line
+        std::printf("%s", piece.c_str());
+    }
     if (g_prof_on) {
         double tot = 0;
         for (double v : g_prof) tot += v;
@@ -852,4 +1081,51 @@ int main(int argc, char** argv) {
     std::printf("\nRSS_MB before_load=%.1f after_load=%.1f peak_end=%.1f proj_weights=%.1f\n", rss0, rss1, rss_mb(),
                 model.proj_bytes / 1048576.0);
     return 0;
+}
+
+int main(int argc, char** argv) {
+    std::string model_dir = "models/gpt2", prompt, ids_arg, bench_shape;
+    int n_new = 32, runs = 3, warmup = 1, threads = 1, max_ctx = 2048;
+    bool int8 = false;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string { if (i + 1 >= argc) throw std::runtime_error("missing value for " + a); return argv[++i]; };
+        if (a == "--model") model_dir = next();
+        else if (a == "--prompt") prompt = next();
+        else if (a == "--ids") ids_arg = next();
+        else if (a == "--n") n_new = std::stoi(next());
+        else if (a == "--runs") runs = std::stoi(next());
+        else if (a == "--warmup") warmup = std::stoi(next());
+        else if (a == "--threads") threads = std::stoi(next());
+        else if (a == "--bench-gemm") bench_shape = next();
+        else if (a == "--int8") int8 = true;
+        else if (a == "--ctx") max_ctx = std::stoi(next());
+        else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
+    }
+
+    g_tiles.mc = env_int("TILE_MC", g_tiles.mc);
+    g_tiles.nc = env_int("TILE_NC", g_tiles.nc);
+    g_tiles.kc = env_int("TILE_KC", g_tiles.kc);
+    ThreadPool pool(threads);
+    if (threads > 1) g_pool = &pool;
+    if (!bench_shape.empty()) {
+        std::vector<int> d = parse_ids(bench_shape);
+        return bench_gemm(d.at(0), d.at(1), d.at(2));
+    }
+
+    std::ifstream cf(model_dir + "/config.json");
+    if (!cf) throw std::runtime_error("cannot open " + model_dir + "/config.json");
+    std::stringstream ss; ss << cf.rdbuf();
+    const std::string arch = json::parse(ss.str())["model_type"].str;
+    if (arch == "gpt2") {
+        Gpt2 model; model.int8 = int8;
+        Gpt2Tokenizer tok;
+        return generate(model, tok, model_dir, [&] { model.load(model_dir); tok.load(model_dir); }, prompt, ids_arg, n_new, runs, warmup);
+    }
+    if (arch == "llama") {
+        Llama model; model.int8 = int8;
+        LlamaVocab tok;
+        return generate(model, tok, model_dir, [&] { model.load(model_dir, max_ctx); tok.load(model_dir); }, prompt, ids_arg, n_new, runs, warmup);
+    }
+    throw std::runtime_error("unsupported model_type " + arch);
 }
