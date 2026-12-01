@@ -92,11 +92,18 @@ public:
     }
     // Reads one tensor and converts it to fp32 (supports F32, F16, BF16).
     std::vector<float> load(const std::string& n) {
+        std::vector<float> out;
+        load_into(n, out);
+        return out;
+    }
+    // Same, into a caller-owned buffer (reused across tensors to avoid heap churn at load time).
+    void load_into(const std::string& n, std::vector<float>& out) {
         const TensorInfo& t = info(n);
-        std::vector<char> raw(t.end - t.begin);
+        raw_.resize(t.end - t.begin);
+        std::vector<char>& raw = raw_;
         f_.seekg((std::streamoff)(data_off_ + t.begin));
         f_.read(raw.data(), (std::streamsize)raw.size());
-        std::vector<float> out((size_t)t.numel());
+        out.resize((size_t)t.numel());
         if (t.dtype == "F32") {
             std::memcpy(out.data(), raw.data(), raw.size());
         } else if (t.dtype == "BF16") {
@@ -108,10 +115,10 @@ public:
         } else {
             throw std::runtime_error("unsupported dtype " + t.dtype + " for " + n);
         }
-        return out;
     }
 
 private:
+    std::vector<char> raw_;
     std::ifstream f_;
     uint64_t data_off_ = 0;
     std::map<std::string, TensorInfo> tensors_;
@@ -371,7 +378,12 @@ static void micro(int mr, int nr, int kc, const float* A, const float* Bp, float
     if (nr < NR) for (int r = 0; r < mr; ++r) std::memcpy(C + r * ldc, tmp + r * NR, sizeof(float) * nr);
 }
 
-static void gemm(float* C, const float* A, const float* B, const float* bias, int M, int K, int N) {
+// C[M,N] = A[M,K] @ B (+ bias). B is reached only through pack(Bp, k0, kc, j0, nc), which
+// writes B[k0:k0+kc, j0:j0+nc] as fp32 NR-wide panels; that lets one GEMM serve fp32 weights
+// and int8 weights (dequantized while packing). With scale != nullptr the epilogue computes
+// C = bias + (A @ B) * scale[col] after the full K reduction.
+template <class PackB>
+static void gemm(float* C, const float* A, const PackB& pack, const float* bias, const float* scale, int M, int K, int N) {
     // Never make column blocks so wide that some threads get no work.
     const int nc = std::max(NR, std::min(round_up(g_tiles.nc, NR), round_up(ceil_div(N, n_threads()), NR)));
     const int kc = g_tiles.kc, mc = round_up(g_tiles.mc, MR);
@@ -387,12 +399,12 @@ static void gemm(float* C, const float* A, const float* B, const float* bias, in
         const int j0 = t * nc, jn = std::min(nc, N - j0);
         for (int m = 0; m < M; ++m) {
             float* c = C + (size_t)m * N + j0;
-            if (bias) std::memcpy(c, bias + j0, sizeof(float) * jn);
+            if (bias && !scale) std::memcpy(c, bias + j0, sizeof(float) * jn);
             else std::memset(c, 0, sizeof(float) * jn);
         }
         for (int p0 = 0; p0 < K; p0 += kc) {
             const int kk = std::min(kc, K - p0);
-            pack_b(Bp.data(), B + (size_t)p0 * N + j0, N, kk, jn);
+            pack(Bp.data(), p0, kk, j0, jn);
             for (int i0 = 0; i0 < M; i0 += mc) {
                 const int mm = std::min(mc, M - i0);
                 for (int jp = 0; jp < jn; jp += NR) {
@@ -403,14 +415,122 @@ static void gemm(float* C, const float* A, const float* B, const float* bias, in
                 }
             }
         }
+        if (scale)
+            for (int m = 0; m < M; ++m) {
+                float* c = C + (size_t)m * N + j0;
+                for (int j = 0; j < jn; ++j) c[j] = c[j] * scale[j0 + j] + (bias ? bias[j0 + j] : 0.0f);
+            }
     });
 }
 
+static void gemm_f32(float* C, const float* A, const float* B, const float* bias, int M, int K, int N) {
+    auto pack = [&](float* Bp, int k0, int kc, int j0, int nc) { pack_b(Bp, B + (size_t)k0 * N + j0, N, kc, nc); };
+    gemm(C, A, pack, bias, nullptr, M, K, N);
+}
+
+// ---------------------------------------------------------------- int8 weights
+// Linear weight, logically [K, N] (in x out): fp32 row-major, or int8 with one fp32 scale per
+// output column (symmetric: w ~= q * scale, q in [-127, 127]).
+// int8 is stored column-blocked as [Np/QB][K][QB] (Np = N rounded up to QB, zero padded) so
+// that a QB-column strip is one contiguous stream: walking down a row-major matrix 64 bytes
+// at a time ran at 4.2 GB/s from DRAM versus 16.6 GB/s for sequential reads.
+constexpr int QB = 64;
+struct Weight {
+    int K = 0, N = 0;
+    std::vector<float> f;
+    std::vector<int8_t> q;      // [Np/QB][K][QB]
+    std::vector<float> scale;   // [Np], padding columns have scale 1
+    int Np() const { return round_up(N, QB); }
+    bool quantized() const { return !q.empty(); }
+    size_t bytes() const { return f.size() * 4 + q.size() + scale.size() * 4; }
+};
+
+// Takes ownership of w for fp32; for int8 only reads it (so a scratch buffer can be reused).
+static Weight make_weight(std::vector<float>& w, int K, int N, bool int8) {
+    Weight W;
+    W.K = K; W.N = N;
+    if (!int8) { W.f = std::move(w); return W; }
+    const int Np = W.Np();
+    W.q.assign((size_t)K * Np, 0);
+    W.scale.assign(Np, 0.0f);
+    for (int k = 0; k < K; ++k)
+        for (int n = 0; n < N; ++n) W.scale[n] = std::max(W.scale[n], std::fabs(w[(size_t)k * N + n]));
+    for (int n = 0; n < Np; ++n) W.scale[n] = W.scale[n] > 0 ? W.scale[n] / 127.0f : 1.0f;
+    for (int k = 0; k < K; ++k)
+        for (int n = 0; n < N; ++n) {
+            const float v = std::nearbyint(w[(size_t)k * N + n] / W.scale[n]);
+            W.q[((size_t)(n / QB) * K + k) * QB + n % QB] = (int8_t)std::max(-127.0f, std::min(127.0f, v));
+        }
+    return W;
+}
+
+// Decode matvec with fused dequantization: y[n] = bias[n] + scale[n] * sum_k x[k] * q[k, n].
+// Each QB=64-column strip is read sequentially with 8 AVX2 accumulators held in registers.
+static void matvec_q8(float* y, const float* x, const Weight& W, const float* bias) {
+    const int K = W.K, N = W.N, nblk = W.Np() / QB;
+    const float* scale = W.scale.data();
+    const int per = ceil_div(nblk, n_threads());
+    parallel_for(ceil_div(nblk, per), [&](int t) {
+        for (int b = t * per; b < std::min(nblk, (t + 1) * per); ++b) {
+            const int j = b * QB;
+            const int8_t* q = W.q.data() + (size_t)b * K * QB;
+            alignas(32) float out[QB];
+#ifdef __AVX2__
+            __m256 acc[8];
+            for (int i = 0; i < 8; ++i) acc[i] = _mm256_setzero_ps();
+            for (int k = 0; k < K; ++k, q += QB) {
+                const __m256 xv = _mm256_broadcast_ss(x + k);
+                const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q));
+                const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + 32));
+                const __m128i h[4] = {_mm256_castsi256_si128(r0), _mm256_extracti128_si256(r0, 1),
+                                      _mm256_castsi256_si128(r1), _mm256_extracti128_si256(r1, 1)};
+                for (int i = 0; i < 4; ++i) {
+                    const __m256 lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(h[i]));
+                    const __m256 hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(h[i], 8)));
+                    acc[2 * i] = _mm256_fmadd_ps(xv, lo, acc[2 * i]);
+                    acc[2 * i + 1] = _mm256_fmadd_ps(xv, hi, acc[2 * i + 1]);
+                }
+            }
+            for (int i = 0; i < 8; ++i) _mm256_store_ps(out + 8 * i, _mm256_mul_ps(acc[i], _mm256_loadu_ps(scale + j + 8 * i)));
+#else
+            for (int i = 0; i < QB; ++i) out[i] = 0.0f;
+            for (int k = 0; k < K; ++k, q += QB)
+                for (int i = 0; i < QB; ++i) out[i] += x[k] * (float)q[i];
+            for (int i = 0; i < QB; ++i) out[i] *= scale[j + i];
+#endif
+            const int w = std::min(QB, N - j);  // drop padding columns
+            for (int i = 0; i < w; ++i) y[j + i] = out[i] + (bias ? bias[j + i] : 0.0f);
+        }
+    });
+}
+
+// Prefill GEMM packer for blocked int8: dequantizes (without scale) into fp32 NR-wide panels.
+static void pack_b_q8(float* Bp, const Weight& W, int k0, int kc, int j0, int nc) {
+    for (int j = j0; j < j0 + nc; j += NR) {  // NR divides QB, so a panel never straddles strips
+        const int8_t* src = W.q.data() + ((size_t)(j / QB) * W.K + k0) * QB + j % QB;
+        for (int k = 0; k < kc; ++k, src += QB, Bp += NR) {
+#ifdef __AVX2__
+            const __m128i r = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+            _mm256_store_ps(Bp, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(r)));
+            _mm256_store_ps(Bp + 8, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(r, 8))));
+#else
+            for (int i = 0; i < NR; ++i) Bp[i] = (float)src[i];
+#endif
+        }
+    }
+}
+
 // Prefill (M > 1) goes through the tiled GEMM; decode (M = 1) through the matvec.
-static void linear(float* C, const float* A, const float* W, const float* bias, int M, int K, int N) {
+static void linear(float* C, const float* A, const Weight& W, const float* bias, int M) {
     ProfScope ps(M == 1 ? P_MATVEC : P_MATMUL);
-    if (M == 1) linear_vec(C, A, W, bias, K, N);
-    else gemm(C, A, W, bias, M, K, N);
+    if (W.quantized()) {
+        if (M == 1) matvec_q8(C, A, W, bias);
+        else gemm(C, A, [&](float* Bp, int k0, int kc, int j0, int nc) { pack_b_q8(Bp, W, k0, kc, j0, nc); },
+                  bias, W.scale.data(), M, W.K, W.N);
+    } else {
+        if (M == 1) linear_vec(C, A, W.f.data(), bias, W.K, W.N);
+        else gemm_f32(C, A, W.f.data(), bias, M, W.K, W.N);
+    }
 }
 
 static void layernorm(float* out, const float* x, const float* g, const float* b, int M, int C, float eps = 1e-5f) {
@@ -470,14 +590,27 @@ struct Gpt2Config {
 };
 
 struct Gpt2Layer {
-    std::vector<float> ln1_g, ln1_b, attn_w, attn_b, proj_w, proj_b;
-    std::vector<float> ln2_g, ln2_b, fc_w, fc_b, mlp_proj_w, mlp_proj_b;
+    std::vector<float> ln1_g, ln1_b, attn_b, proj_b, ln2_g, ln2_b, fc_b, mlp_proj_b;
+    Weight attn_w, proj_w, fc_w, mlp_proj_w;  // fp32 or int8 (--int8)
     std::vector<float> k_cache, v_cache;  // [n_ctx, n_embd]
 };
 
 class Gpt2 {
 public:
     Gpt2Config cfg;
+    bool int8 = false;          // quantize the four projections at load time
+    size_t proj_bytes = 0;      // bytes held by the four projection weights (all layers)
+
+    // Loads a [K, N] projection weight, quantizing it if int8 is set.
+    Weight load_w(SafeTensors& st, const std::string& n) {
+        const TensorInfo& t = st.info(n);
+        std::vector<float> buf;
+        std::vector<float>& src = int8 ? scratch_ : buf;
+        st.load_into(n, src);
+        Weight w = make_weight(src, (int)t.shape.at(0), (int)t.shape.at(1), int8);
+        proj_bytes += w.bytes();
+        return w;
+    }
 
     void load(const std::string& dir) {
         std::ifstream cf(dir + "/config.json");
@@ -502,15 +635,16 @@ public:
             std::string p = pre + "h." + std::to_string(l) + ".";
             Gpt2Layer& L = layers_[l];
             L.ln1_g = st.load(p + "ln_1.weight");        L.ln1_b = st.load(p + "ln_1.bias");
-            L.attn_w = st.load(p + "attn.c_attn.weight"); L.attn_b = st.load(p + "attn.c_attn.bias");
-            L.proj_w = st.load(p + "attn.c_proj.weight"); L.proj_b = st.load(p + "attn.c_proj.bias");
+            L.attn_w = load_w(st, p + "attn.c_attn.weight"); L.attn_b = st.load(p + "attn.c_attn.bias");
+            L.proj_w = load_w(st, p + "attn.c_proj.weight"); L.proj_b = st.load(p + "attn.c_proj.bias");
             L.ln2_g = st.load(p + "ln_2.weight");        L.ln2_b = st.load(p + "ln_2.bias");
-            L.fc_w = st.load(p + "mlp.c_fc.weight");      L.fc_b = st.load(p + "mlp.c_fc.bias");
-            L.mlp_proj_w = st.load(p + "mlp.c_proj.weight"); L.mlp_proj_b = st.load(p + "mlp.c_proj.bias");
+            L.fc_w = load_w(st, p + "mlp.c_fc.weight");      L.fc_b = st.load(p + "mlp.c_fc.bias");
+            L.mlp_proj_w = load_w(st, p + "mlp.c_proj.weight"); L.mlp_proj_b = st.load(p + "mlp.c_proj.bias");
             L.k_cache.assign((size_t)cfg.n_ctx * cfg.n_embd, 0.0f);
             L.v_cache.assign((size_t)cfg.n_ctx * cfg.n_embd, 0.0f);
         }
         logits_.resize(cfg.vocab);
+        std::vector<float>().swap(scratch_);
         debug_layer_ = env_int("DEBUG_LAYER", -2);
         debug_attn_ = env_int("DEBUG_ATTN", -2);
     }
@@ -531,7 +665,7 @@ public:
         for (int l = 0; l < cfg.n_layer; ++l) {
             Gpt2Layer& L = layers_[l];
             layernorm(xn_.data(), x, L.ln1_g.data(), L.ln1_b.data(), S, C, cfg.eps);
-            linear(qkv_.data(), xn_.data(), L.attn_w.data(), L.attn_b.data(), S, C, 3 * C);
+            linear(qkv_.data(), xn_.data(), L.attn_w, L.attn_b.data(), S);
             for (int s = 0; s < S; ++s) {
                 std::memcpy(&L.k_cache[(size_t)(pos_ + s) * C], &qkv_[(size_t)s * 3 * C + C], sizeof(float) * C);
                 std::memcpy(&L.v_cache[(size_t)(pos_ + s) * C], &qkv_[(size_t)s * 3 * C + 2 * C], sizeof(float) * C);
@@ -563,13 +697,13 @@ public:
                     if (debug_attn_ == l && h == 0 && s == S - 1) dump_vec("ATTN", l, sc, T);
                 }
             }); }
-            linear(tmp_.data(), att_.data(), L.proj_w.data(), L.proj_b.data(), S, C, C);
+            linear(tmp_.data(), att_.data(), L.proj_w, L.proj_b.data(), S);
             for (size_t i = 0; i < (size_t)S * C; ++i) x[i] += tmp_[i];
 
             layernorm(xn_.data(), x, L.ln2_g.data(), L.ln2_b.data(), S, C, cfg.eps);
-            linear(h_.data(), xn_.data(), L.fc_w.data(), L.fc_b.data(), S, C, 4 * C);
+            linear(h_.data(), xn_.data(), L.fc_w, L.fc_b.data(), S);
             { ProfScope ps(P_GELU); gelu_new(h_.data(), (size_t)S * 4 * C); }
-            linear(tmp_.data(), h_.data(), L.mlp_proj_w.data(), L.mlp_proj_b.data(), S, 4 * C, C);
+            linear(tmp_.data(), h_.data(), L.mlp_proj_w, L.mlp_proj_b.data(), S);
             for (size_t i = 0; i < (size_t)S * C; ++i) x[i] += tmp_[i];
 
             if (debug_layer_ == -1 || debug_layer_ == l) dump_vec("LAYER", l, x + (size_t)(S - 1) * C, C);
@@ -588,7 +722,7 @@ public:
     }
 
 private:
-    std::vector<float> wte_, wpe_, lnf_g_, lnf_b_;
+    std::vector<float> wte_, wpe_, lnf_g_, lnf_b_, scratch_;
     std::vector<Gpt2Layer> layers_;
     std::vector<float> x_, xn_, qkv_, att_, tmp_, h_, logits_;
     int pos_ = 0, cap_ = 0, debug_layer_ = -2, debug_attn_ = -2;
@@ -628,7 +762,7 @@ static int bench_gemm(int M, int K, int N) {
     std::vector<double> tn, tt;
     for (int rep = 0; rep < 9; ++rep) {
         double t0 = now_ms(); naive_matmul(C1.data(), A.data(), B.data(), bias.data(), M, K, N);
-        double t1 = now_ms(); gemm(C2.data(), A.data(), B.data(), bias.data(), M, K, N);
+        double t1 = now_ms(); gemm_f32(C2.data(), A.data(), B.data(), bias.data(), M, K, N);
         double t2 = now_ms();
         if (rep) { tn.push_back(t1 - t0); tt.push_back(t2 - t1); }
     }
@@ -653,6 +787,7 @@ static std::vector<int> parse_ids(const std::string& s) {
 int main(int argc, char** argv) {
     std::string model_dir = "models/gpt2", prompt, ids_arg, bench_shape;
     int n_new = 32, runs = 3, warmup = 1, threads = 1;
+    bool int8 = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) throw std::runtime_error("missing value for " + a); return argv[++i]; };
@@ -664,6 +799,7 @@ int main(int argc, char** argv) {
         else if (a == "--warmup") warmup = std::stoi(next());
         else if (a == "--threads") threads = std::stoi(next());
         else if (a == "--bench-gemm") bench_shape = next();
+        else if (a == "--int8") int8 = true;
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
 
@@ -679,6 +815,7 @@ int main(int argc, char** argv) {
 
     const double rss0 = rss_mb();
     Gpt2 model;
+    model.int8 = int8;
     model.load(model_dir);
     const double rss1 = rss_mb();
     Gpt2Tokenizer tok;
@@ -712,6 +849,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < P_COUNT; ++i)
             if (g_prof[i] > 0) std::fprintf(stderr, "PROFILE %-16s %9.1f ms  %5.1f%%\n", kProfNames[i], g_prof[i], 100 * g_prof[i] / tot);
     }
-    std::printf("\nRSS_MB before_load=%.1f after_load=%.1f peak_end=%.1f\n", rss0, rss1, rss_mb());
+    std::printf("\nRSS_MB before_load=%.1f after_load=%.1f peak_end=%.1f proj_weights=%.1f\n", rss0, rss1, rss_mb(),
+                model.proj_bytes / 1048576.0);
     return 0;
 }

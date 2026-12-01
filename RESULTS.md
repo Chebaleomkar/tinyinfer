@@ -96,3 +96,77 @@ What I tried, in order:
 
 Profile of a 117-token prefill (`PROFILE=1`) before step 4: matmul 88%, GELU 7% (scalar
 `std::tanh`), attention 3%, LM head 2%.
+
+## Milestone 2: int8 weight-only quantization (GPT-2 124M)
+
+`--int8` quantizes `attn_w`, `proj_w`, `fc_w` and `mlp_proj_w` at load time:
+
+- symmetric, one fp32 scale per output channel, so `w ~= q * scale` with `q` in [-127, 127];
+- embeddings, the tied LM head, layernorms and biases stay fp32;
+- activations stay fp32. Dequantization is fused into the kernels: the decode matvec
+  converts int8 to fp32 in registers, and the prefill GEMM converts while packing B. The
+  per-channel scale is applied once, after the full K reduction.
+
+The fp32 rows were re-measured in the same session as the int8 rows.
+
+**Gate:**
+
+- First generated token equals the fp32 engine on all 3 prompts: **PASS**. The fp32 engine
+  matches HF 32/32, so "match vs HF" below is also the match against the fp32 engine.
+- Token match over 32 tokens: **78/96 (81%)**, not 100%. The prompts stay identical for
+  29, 17 and 32 tokens respectively. After the first divergence the two continuations are
+  different texts. Example, 33-token prompt at token 17: fp32 gives "...was the first",
+  int8 gives "..., which was". This is a near-tie between two fluent continuations.
+- Memory, from `/proc/self/status` VmRSS and the engine's own byte count:
+
+| | fp32 | int8 | ratio |
+|---|---|---|---|
+| projection weights (4 per layer x 12) | 324.0 MB | 81.3 MB | 3.99x |
+| process RSS after load | 551.4 MB | 308.5 MB | 1.79x |
+| process RSS at end of generation | 569.9 MB | 327.9 MB | 1.74x |
+
+  The prompt's target of "about 548 MB to about 160 MB total" cannot be reached while the
+  embeddings stay fp32:
+  - `wte` (50257 x 768) alone is 154 MB;
+  - the KV cache (12 layers x 1024 positions x 768 x 2 x 4 B) is 75 MB.
+
+  The 4x applies to the quantized weights only.
+
+- Decode improves at both thread counts. At 1 thread: 40.0–42.9 to 61.6–72.3 tok/s. At
+  6 threads: 59.5–64.0 to 146.1–149.3 tok/s.
+
+| run | threads | prompt tok | TTFT C++ ms | TTFT torch ms | decode C++ tok/s | decode torch tok/s | match vs HF |
+|---|---|---|---|---|---|---|---|
+| m2_fp32_t1 | 1 | 6 | 48.6 | 70.7 | 42.9 | 31.6 | 32/32 |
+| m2_fp32_t1 | 1 | 33 | 104.5 | 134.1 | 42.3 | 31.4 | 32/32 |
+| m2_fp32_t1 | 1 | 117 | 275.7 | 357.8 | 40.0 | 30.2 | 32/32 |
+| m2_int8_t1 | 1 | 6 | 27.0 | 72.5 | 72.3 | 30.4 | 29/32 |
+| m2_int8_t1 | 1 | 33 | 80.6 | 132.6 | 71.8 | 30.8 | 17/32 |
+| m2_int8_t1 | 1 | 117 | 254.2 | 377.4 | 61.6 | 27.1 | 32/32 |
+| m2_fp32_t6 | 6 | 6 | 20.0 | 59.6 | 64.0 | 32.0 | 32/32 |
+| m2_fp32_t6 | 6 | 33 | 32.1 | 68.3 | 59.5 | 31.4 | 32/32 |
+| m2_fp32_t6 | 6 | 117 | 68.4 | 132.6 | 60.4 | 30.4 | 32/32 |
+| m2_int8_t6 | 6 | 6 | 9.7 | 52.3 | 146.1 | 31.4 | 29/32 |
+| m2_int8_t6 | 6 | 33 | 22.8 | 69.6 | 149.3 | 30.6 | 17/32 |
+| m2_int8_t6 | 6 | 117 | 59.3 | 141.7 | 146.2 | 29.9 | 32/32 |
+
+### What mattered
+
+1. **Weight layout, not arithmetic.** The first int8 matvec read the row-major [K, N] int8
+   matrix 64 columns at a time, which is a strided walk down the matrix. It gave no
+   speedup (decode 39.4 tok/s at 1 thread, the same as fp32). An isolated test showed:
+
+   | access pattern on 85 MB of weights, 1 thread | bandwidth |
+   |---|---|
+   | int8, strided walk down the columns | 4.2 GB/s |
+   | fp32, row-streaming | 16.6 GB/s |
+   | int8, same kernel with the matrix in cache | 13 G weights/s |
+
+   The fix was to store int8 weights column-blocked as `[N/64][K][64]`, so each 64-column
+   strip is one sequential stream. That took decode on the 6-token prompt from 39.4 to
+   65.7 tok/s at 1 thread and from 101.3 to 145.3 tok/s at 6 threads (`PROFILE=1`,
+   128 tokens).
+2. **The LM head is now the bottleneck.** With int8 projections at 6 threads, the fp32
+   tied LM head (154 MB per token) takes 57% of decode time and the int8 matvecs take 35%.
+   The int8 matvec reaches about 35 GB/s at 6 threads, close to this laptop's DRAM limit.
+   Quantizing the LM head would be the next decode win. It was out of scope by spec.
