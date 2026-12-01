@@ -27,7 +27,10 @@ PROMPTS = [
     "laptop, and eventually the smartphone followed. Today, the single most important trend in",
 ]
 N_NEW, RUNS, WARMUP = 32, 3, 1
-CORE = os.environ.get("BENCH_CORE", "2")
+# One logical CPU per physical core (siblings are 2k/2k+1 on this Ryzen 5 4600H).
+CORES = {1: "2", 6: "0,2,4,6,8,10"}
+CORE = "2"
+THREADS = 1
 CXXFLAGS = os.environ.get("CXXFLAGS", "-O3 -march=native -std=c++17 -Wall")
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
@@ -41,7 +44,7 @@ def sh(cmd, **kw):
 
 
 def run_engine(model, ids, prompt, extra):
-    cmd = ["taskset", "-c", CORE, "./engine", "--model", model, "--n", str(N_NEW),
+    cmd = ["taskset", "-c", CORE, "./engine", "--threads", str(THREADS), "--model", model, "--n", str(N_NEW),
            "--runs", str(RUNS), "--warmup", str(WARMUP)] + extra
     cmd += ["--prompt", prompt] if prompt is not None else ["--ids", ",".join(map(str, ids))]
     out = sh(cmd)
@@ -62,11 +65,11 @@ def run_engine(model, ids, prompt, extra):
 
 
 def run_torch(model, ids, timing):
-    cmd = ["taskset", "-c", CORE, PY, "bench_torch.py", "--model", model, "--ids",
+    cmd = ["taskset", "-c", CORE, PY, "bench_torch.py", "--threads", str(THREADS), "--model", model, "--ids",
            ",".join(map(str, ids)), "--n", str(N_NEW), "--runs", str(RUNS), "--warmup", str(WARMUP)]
     if not timing:
         cmd.append("--no-timing")
-    return json.loads(sh(cmd, env={**os.environ, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}).strip().splitlines()[-1])
+    return json.loads(sh(cmd).strip().splitlines()[-1])
 
 
 def main():
@@ -76,7 +79,11 @@ def main():
     ap.add_argument("--engine-args", default="")
     ap.add_argument("--no-torch-timing", action="store_true", help="reference tokens only")
     ap.add_argument("--no-build", action="store_true")
+    ap.add_argument("--threads", type=int, default=1, choices=sorted(CORES))
     a = ap.parse_args()
+    global CORE, THREADS
+    THREADS = a.threads
+    CORE = os.environ.get("BENCH_CORE", CORES[a.threads])
 
     if not a.no_build:
         sh(["g++", *shlex.split(CXXFLAGS), "-o", "engine", "main.cpp"])
@@ -100,7 +107,7 @@ def main():
                      "first_divergence": first_div, "exact": ok})
 
     med = lambda xs: statistics.median(xs) if xs else float("nan")
-    print(f"\n[{a.label}] model={a.model} engine-args='{a.engine_args}' CXXFLAGS='{CXXFLAGS}' core={CORE}")
+    print(f"\n[{a.label}] model={a.model} engine-args='{a.engine_args}' CXXFLAGS='{CXXFLAGS}' threads={THREADS} cores={CORE}")
     print(f"{'prompt':>7} | {'TTFT C++ ms':>11} | {'TTFT torch ms':>13} | {'decode C++ tok/s':>16} | "
           f"{'decode torch tok/s':>18} | {'match vs HF':>11}")
     for r in rows:
@@ -114,7 +121,7 @@ def main():
     os.makedirs(os.path.join(HERE, "results"), exist_ok=True)
     with open(os.path.join(HERE, "results", f"{a.label}.json"), "w") as f:
         json.dump({"label": a.label, "model": a.model, "engine_args": a.engine_args, "cxxflags": CXXFLAGS,
-                   "core": CORE, "gate_pass": all_ok, "rows": rows}, f, indent=1)
+                   "cores": CORE, "threads": THREADS, "gate_pass": all_ok, "rows": rows}, f, indent=1)
     sys.exit(0 if all_ok else 1)
 
 
