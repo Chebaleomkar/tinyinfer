@@ -3,3 +3,5 @@ models/
 engine
 engine_*
 __pycache__/
+.venv-cuda/
+*.o

@@ -24,13 +24,16 @@ torch.set_num_interop_threads(1)
 
 
 def greedy_timed(model, ids, n_new):
+    # int(nxt) copies the token to the host, which waits for the GPU, so every timestamp
+    # below is taken after the work it measures has finished (also on CUDA).
     with torch.inference_mode():
         t0 = time.perf_counter()
         out = model(ids, use_cache=True, logits_to_keep=1)
         nxt = out.logits[:, -1, :].argmax(-1, keepdim=True)
+        first = int(nxt)
         t1 = time.perf_counter()
         past = out.past_key_values
-        toks = [int(nxt)]
+        toks = [first]
         for _ in range(n_new - 1):
             out = model(nxt, past_key_values=past, use_cache=True)
             past = out.past_key_values
@@ -49,19 +52,24 @@ def main():
     ap.add_argument("--warmup", type=int, default=1)
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--no-timing", action="store_true", help="only produce reference tokens")
+    ap.add_argument("--no-ref", action="store_true", help="skip HF generate (timing only)")
+    ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
+    ap.add_argument("--dtype", default="float32", choices=["float32", "float16"])
     a = ap.parse_args()
 
-    model = AutoModelForCausalLM.from_pretrained(a.model, torch_dtype=torch.float32)
+    model = AutoModelForCausalLM.from_pretrained(a.model, dtype=getattr(torch, a.dtype)).to(a.device)
     model.eval()
-    ids = torch.tensor([[int(t) for t in a.ids.split(",")]])
+    ids = torch.tensor([[int(t) for t in a.ids.split(",")]], device=a.device)
 
     # The C++ engine never stops at EOS, so disable EOS here too (min_new_tokens would
     # instead mask the EOS logit and change the argmax).
     model.generation_config.eos_token_id = None
-    with torch.inference_mode():
-        gen = model.generate(ids, attention_mask=torch.ones_like(ids), do_sample=False,
-                             max_new_tokens=a.n, pad_token_id=0)
-    ref = gen[0, ids.shape[1]:].tolist()
+    ref = []
+    if not a.no_ref:
+        with torch.inference_mode():
+            gen = model.generate(ids, attention_mask=torch.ones_like(ids), do_sample=False,
+                                 max_new_tokens=a.n, pad_token_id=0)
+        ref = gen[0, ids.shape[1]:].tolist()
 
     res = {"ref_tokens": ref, "ttft_ms": [], "decode_tok_s": []}
     if not a.no_timing:

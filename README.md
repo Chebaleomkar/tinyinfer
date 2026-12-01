@@ -1,7 +1,7 @@
 # inference-project
 
 A GPT-2 and LLaMA inference engine in C++17 with **no dependencies**: the standard library
-plus x86 intrinsics. It runs greedy decoding with a KV cache, in fp32 or int8 weight-only
+plus x86 intrinsics. The CUDA runtime is used only by the optional GPU backend. It runs greedy decoding with a KV cache, in fp32 or int8 weight-only
 quantization, single- or multi-threaded (`std::thread`). It benchmarks itself against
 PyTorch on the same model, the same prompts and the same pinned CPU cores.
 
@@ -15,6 +15,7 @@ PyTorch on the same model, the same prompts and the same pinned CPU cores.
 | `debug_compare.py` | layer-by-layer comparison of the `DEBUG_LAYER` trace against HF hidden states |
 | `tune_tiles.py` | GEMM tile-size sweep |
 | `make_tables.py` | renders the tables below from `results/*.json` |
+| `gpu.cu`, `gpu.hpp`, `gpu_models.hpp` | optional CUDA backend: kernels, plain-C++ interface, GPU forward passes |
 | `RESULTS.md` | full per-milestone log: what was tried, what won, profiles |
 
 ## Build and run
@@ -155,6 +156,54 @@ labelled `fp32` are C++ fp32 vs PyTorch fp32.
 | projection weights | 3696.0 MB | 925.5 MB |
 | process RSS after load | 4313.6 MB | 1542.8 MB |
 
+## Milestone 4: CUDA backend (GTX 1650, 4 GB)
+
+Hand-written kernels with no cuBLAS:
+
+- a tiled GEMM with an 8x8 per-thread tile, padded shared memory and split-K;
+- a multi-row split-K matvec for 8 rows or fewer, and for decode;
+- warp-per-key attention;
+- a warp-per-row LM head;
+- block reductions for the norms and the argmax.
+
+Build:
+
+```sh
+/usr/local/cuda/bin/nvcc -O3 -arch=sm_75 -c gpu.cu -o gpu.o
+g++ -O3 -march=native -DUSE_CUDA main.cpp gpu.o -L/usr/local/cuda/lib64 -lcudart -o engine_gpu
+python run_all.py --gpu [--engine-args=--int8] [--torch-dtype float16]
+```
+
+Gates:
+
+- GPT-2 fp32 matches HF 32/32 on all prompts.
+- tiny-random-Llama matches HF 32/32 in fp32 and int8.
+- GPU tokens are identical to the CPU engine's for GPT-2 fp32, GPT-2 int8 and TinyLlama
+  int8.
+
+The measured device limits are 180 GB/s and 2.4 TFLOP/s fp32. PyTorch is 2.14.1+cu130,
+timed on CUDA.
+
+| run | threads | prompt tok | TTFT C++ ms | TTFT torch ms | decode C++ tok/s | decode torch tok/s | match vs HF |
+|---|---|---|---|---|---|---|---|
+| m4_gpu_gpt2_fp32 | 1 | 6 | 4.1 | 6.2 | 286.8 | 174.2 | 32/32 |
+| m4_gpu_gpt2_fp32 | 1 | 33 | 9.6 | 8.0 | 286.3 | 173.7 | 32/32 |
+| m4_gpu_gpt2_fp32 | 1 | 117 | 20.1 | 14.0 | 252.7 | 169.0 | 32/32 |
+| m4_gpu_gpt2_int8 | 1 | 6 | 4.0 | 7.3 | 347.2 | 147.2 | 29/32 |
+| m4_gpu_gpt2_int8 | 1 | 33 | 8.9 | 8.8 | 383.4 | 174.3 | 17/32 |
+| m4_gpu_gpt2_int8 | 1 | 117 | 19.0 | 14.6 | 340.8 | 173.4 | 32/32 |
+
+TinyLlama-1.1B, C++ int8 vs PyTorch **fp16**. fp32 does not fit in 4 GB. On this card
+PyTorch's fp16 prefill runs cuBLAS tensor-core kernels on a chip without tensor cores
+(TU117), at about 2.8 ms per linear layer. Its TTFT column reflects that hardware quirk,
+not PyTorch-on-GPU in general. See RESULTS.md.
+
+| run | threads | prompt tok | TTFT C++ ms | TTFT torch ms | decode C++ tok/s | decode torch tok/s | match vs HF |
+|---|---|---|---|---|---|---|---|
+| m4_gpu_tinyllama_int8 | 1 | 7 | 28.7 | 419.9 | 65.0 | 56.9 | 32/32 |
+| m4_gpu_tinyllama_int8 | 1 | 45 | 87.6 | 459.8 | 60.5 | 49.5 | 18/32 |
+| m4_gpu_tinyllama_int8 | 1 | 151 | 280.6 | 1881.2 | 54.7 | 46.1 | 31/32 |
+
 ## Known limits
 
 - **No SentencePiece encoder.** LLaMA prompts are passed as ids. Decoding is implemented.
@@ -163,4 +212,5 @@ labelled `fp32` are C++ fp32 vs PyTorch fp32.
 - **fp32 decode matvec.** It is the original k-n loop and is slower than PyTorch on
   TinyLlama at 1 thread.
 - **fp32 LM head.** It stays fp32 by design and dominates int8 decode time.
-- **No GPU backend yet.** The GTX 1650 is unused.
+- **The GPU GEMM is behind cuBLAS.** It reaches about 1.2–1.6 TFLOP/s, so PyTorch still
+  wins GPT-2 fp32 prefill at 33 and 117 tokens on the GPU.

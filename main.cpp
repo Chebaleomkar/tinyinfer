@@ -596,6 +596,8 @@ struct Gpt2Layer {
 };
 
 class Gpt2 {
+    friend class GpuGpt2;  // reads the weights to upload them
+
 public:
     Gpt2Config cfg;
     bool int8 = false;          // quantize the four projections at load time
@@ -772,6 +774,8 @@ struct LlamaLayer {
 };
 
 class Llama {
+    friend class GpuLlama;  // reads the weights to upload them
+
 public:
     LlamaConfig cfg;
     bool int8 = false;
@@ -990,6 +994,10 @@ private:
     std::vector<std::string> pieces_;
 };
 
+#ifdef USE_CUDA
+#include "gpu_models.hpp"
+#endif
+
 // ---------------------------------------------------------------- gemm micro-benchmark
 // --bench-gemm M,K,N : times naive vs tiled GEMM in one process, interleaved so both see the
 // same CPU clock. Reports GFLOP/s and max abs difference between the two results.
@@ -1086,7 +1094,7 @@ static int generate(Model& model, Tok& tok, const std::string&, LoadFn load, con
 int main(int argc, char** argv) {
     std::string model_dir = "models/gpt2", prompt, ids_arg, bench_shape;
     int n_new = 32, runs = 3, warmup = 1, threads = 1, max_ctx = 2048;
-    bool int8 = false;
+    bool int8 = false, use_gpu = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) throw std::runtime_error("missing value for " + a); return argv[++i]; };
@@ -1100,6 +1108,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-gemm") bench_shape = next();
         else if (a == "--int8") int8 = true;
         else if (a == "--ctx") max_ctx = std::stoi(next());
+        else if (a == "--gpu") use_gpu = true;
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
 
@@ -1117,6 +1126,26 @@ int main(int argc, char** argv) {
     if (!cf) throw std::runtime_error("cannot open " + model_dir + "/config.json");
     std::stringstream ss; ss << cf.rdbuf();
     const std::string arch = json::parse(ss.str())["model_type"].str;
+    if (use_gpu) {
+#ifdef USE_CUDA
+        gpu::init();
+        // Weights are loaded and quantized on the CPU, uploaded, and the host copies freed.
+        auto report = [] { std::printf("GPU_MB used=%.1f\n", gpu::used_bytes() / 1048576.0); };
+        if (arch == "gpt2") {
+            GpuGpt2 model; Gpt2Tokenizer tok;
+            auto load = [&] { { Gpt2 host; host.int8 = int8; host.load(model_dir); model.upload(host); } tok.load(model_dir); report(); };
+            return generate(model, tok, model_dir, load, prompt, ids_arg, n_new, runs, warmup);
+        }
+        if (arch == "llama") {
+            GpuLlama model; LlamaVocab tok;
+            auto load = [&] { { Llama host; host.int8 = int8; host.load(model_dir, max_ctx); model.upload(host, 512); } tok.load(model_dir); report(); };
+            return generate(model, tok, model_dir, load, prompt, ids_arg, n_new, runs, warmup);
+        }
+        throw std::runtime_error("unsupported model_type " + arch);
+#else
+        throw std::runtime_error("--gpu needs a build with -DUSE_CUDA (see README)");
+#endif
+    }
     if (arch == "gpt2") {
         Gpt2 model; model.int8 = int8;
         Gpt2Tokenizer tok;

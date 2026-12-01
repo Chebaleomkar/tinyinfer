@@ -34,6 +34,10 @@ THREADS = 1
 CXXFLAGS = os.environ.get("CXXFLAGS", "-O3 -march=native -std=c++17 -Wall")
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
+PY_CUDA = os.path.join(HERE, ".venv-cuda", "bin", "python")   # PyTorch CUDA build, used with --gpu
+NVCC = "/usr/local/cuda/bin/nvcc"
+ENGINE = "./engine"
+TORCH_DEVICE, TORCH_DTYPE = "cpu", "float32"
 
 
 def sh(cmd, **kw):
@@ -44,7 +48,7 @@ def sh(cmd, **kw):
 
 
 def run_engine(model, ids, prompt, extra):
-    cmd = ["taskset", "-c", CORE, "./engine", "--threads", str(THREADS), "--model", model, "--n", str(N_NEW),
+    cmd = ["taskset", "-c", CORE, ENGINE, "--threads", str(THREADS), "--model", model, "--n", str(N_NEW),
            "--runs", str(RUNS), "--warmup", str(WARMUP)] + extra
     cmd += ["--prompt", prompt] if prompt is not None else ["--ids", ",".join(map(str, ids))]
     out = sh(cmd)
@@ -59,17 +63,26 @@ def run_engine(model, ids, prompt, extra):
             kv = dict(p.split("=") for p in rest.split())
             res["ttft_ms"].append(float(kv["ttft_ms"]))
             res["decode_tok_s"].append(float(kv["decode_tok_s"]))
+        elif k == "GPU_MB":
+            res["gpu_mb"] = float(rest.split("=")[1])
         elif k == "RSS_MB":
             res["rss_mb"] = {p.split("=")[0]: float(p.split("=")[1]) for p in rest.split()}
     return res
 
 
 def run_torch(model, ids, timing):
-    cmd = ["taskset", "-c", CORE, PY, "bench_torch.py", "--threads", str(THREADS), "--model", model, "--ids",
-           ",".join(map(str, ids)), "--n", str(N_NEW), "--runs", str(RUNS), "--warmup", str(WARMUP)]
-    if not timing:
-        cmd.append("--no-timing")
-    return json.loads(sh(cmd).strip().splitlines()[-1])
+    """Reference tokens always come from HF on the CPU in fp32. With --gpu the timings come
+    from a second, timing-only run of the CUDA build of PyTorch."""
+    base = ["--threads", str(THREADS), "--model", model, "--ids", ",".join(map(str, ids)), "--n", str(N_NEW),
+            "--runs", str(RUNS), "--warmup", str(WARMUP)]
+    cpu_timing = timing and TORCH_DEVICE == "cpu"
+    res = json.loads(sh(["taskset", "-c", CORE, PY, "bench_torch.py", *base] + ([] if cpu_timing else ["--no-timing"]))
+                     .strip().splitlines()[-1])
+    if timing and TORCH_DEVICE == "cuda":
+        t = json.loads(sh(["taskset", "-c", CORE, PY_CUDA, "bench_torch.py", *base, "--no-ref", "--device", "cuda",
+                           "--dtype", TORCH_DTYPE]).strip().splitlines()[-1])
+        res["ttft_ms"], res["decode_tok_s"] = t["ttft_ms"], t["decode_tok_s"]
+    return res
 
 
 def main():
@@ -80,14 +93,23 @@ def main():
     ap.add_argument("--no-torch-timing", action="store_true", help="reference tokens only")
     ap.add_argument("--no-build", action="store_true")
     ap.add_argument("--threads", type=int, default=1, choices=sorted(CORES))
+    ap.add_argument("--gpu", action="store_true", help="CUDA engine; PyTorch timed on CUDA too")
+    ap.add_argument("--torch-dtype", default="float32", choices=["float32", "float16"],
+                    help="dtype of the PyTorch CUDA timing run (fp32 TinyLlama does not fit in 4 GB)")
     a = ap.parse_args()
-    global CORE, THREADS
+    global CORE, THREADS, ENGINE, TORCH_DEVICE, TORCH_DTYPE
     THREADS = a.threads
     CORE = os.environ.get("BENCH_CORE", CORES[a.threads])
 
-    if not a.no_build:
+    if a.gpu:
+        ENGINE, TORCH_DEVICE, TORCH_DTYPE = "./engine_gpu", "cuda", a.torch_dtype
+        if not a.no_build:
+            sh([NVCC, "-O3", "-arch=sm_75", "-std=c++17", "-c", "gpu.cu", "-o", "gpu.o"])
+            sh(["g++", *shlex.split(CXXFLAGS), "-DUSE_CUDA", "-o", "engine_gpu", "main.cpp", "gpu.o",
+                "-L/usr/local/cuda/lib64", "-Wl,-rpath,/usr/local/cuda/lib64", "-lcudart"])
+    elif not a.no_build:
         sh(["g++", *shlex.split(CXXFLAGS), "-o", "engine", "main.cpp"])
-    extra = shlex.split(a.engine_args)
+    extra = shlex.split(a.engine_args) + (["--gpu"] if a.gpu else [])
     tok = AutoTokenizer.from_pretrained(a.model)
     is_gpt2 = json.load(open(os.path.join(HERE, a.model, "config.json")))["model_type"] == "gpt2"
 
@@ -107,7 +129,8 @@ def main():
                      "first_divergence": first_div, "exact": ok})
 
     med = lambda xs: statistics.median(xs) if xs else float("nan")
-    print(f"\n[{a.label}] model={a.model} engine-args='{a.engine_args}' CXXFLAGS='{CXXFLAGS}' threads={THREADS} cores={CORE}")
+    print(f"\n[{a.label}] model={a.model} engine-args='{a.engine_args}' CXXFLAGS='{CXXFLAGS}' threads={THREADS} cores={CORE}"
+          + (f" | GPU engine, torch timed on cuda/{TORCH_DTYPE}" if a.gpu else ""))
     print(f"{'prompt':>7} | {'TTFT C++ ms':>11} | {'TTFT torch ms':>13} | {'decode C++ tok/s':>16} | "
           f"{'decode torch tok/s':>18} | {'match vs HF':>11}")
     for r in rows:
@@ -115,13 +138,14 @@ def main():
               f"{med(r['cpp']['decode_tok_s']):>16.1f} | {med(r['torch']['decode_tok_s']):>18.1f} | "
               f"{r['match']:>4}/{N_NEW}" + ("" if r["exact"] else f" (first diff @ {r['first_divergence']})"))
     rss = rows[0]["cpp"].get("rss_mb", {})
-    print(f"C++ RSS: {rss}")
+    print(f"C++ RSS: {rss}" + (f"  GPU memory used: {rows[0]['cpp'].get('gpu_mb')} MB" if a.gpu else ""))
     print("CORRECTNESS GATE:", "PASS" if all_ok else "FAIL")
 
     os.makedirs(os.path.join(HERE, "results"), exist_ok=True)
     with open(os.path.join(HERE, "results", f"{a.label}.json"), "w") as f:
         json.dump({"label": a.label, "model": a.model, "engine_args": a.engine_args, "cxxflags": CXXFLAGS,
-                   "cores": CORE, "threads": THREADS, "gate_pass": all_ok, "rows": rows}, f, indent=1)
+                   "cores": CORE, "threads": THREADS, "gpu": a.gpu,
+                   "torch_device": TORCH_DEVICE, "torch_dtype": TORCH_DTYPE, "gate_pass": all_ok, "rows": rows}, f, indent=1)
     sys.exit(0 if all_ok else 1)
 
 

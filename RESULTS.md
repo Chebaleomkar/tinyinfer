@@ -255,3 +255,113 @@ Notes:
   fp32 matvec is still the original k-n loop. Milestone 2 only rewrote the int8 path.
 - **Noise.** The int8 1-thread decode on the 45-token prompt (8.9 tok/s) is below the other
   two prompts (11.3 and 11.7). It was not re-measured, and the number is reported as it came.
+
+## Milestone 4: CUDA backend (GTX 1650)
+
+The user lifted the CPU-only rule once this machine was available. The engine now has an
+optional GPU backend:
+
+- `gpu.cu` holds the kernels, with no cuBLAS and only the CUDA runtime.
+- `gpu.hpp` is a plain C++ interface, so `main.cpp` still builds with g++ alone.
+- `gpu_models.hpp` holds the GPU forward passes.
+
+Weights are loaded and quantized by the CPU code, uploaded once, and the whole forward pass
+runs on the GPU. Each step sends token ids in and gets one argmax back.
+
+Build:
+
+```sh
+/usr/local/cuda/bin/nvcc -O3 -arch=sm_75 -c gpu.cu -o gpu.o
+g++ -O3 -march=native -DUSE_CUDA main.cpp gpu.o -L/usr/local/cuda/lib64 -lcudart -o engine_gpu
+```
+
+Run it with `./engine_gpu --gpu [--int8] ...` or `python run_all.py --gpu`.
+
+**Setup:**
+
+- GPU: GTX 1650 laptop (TU117, sm_75, 14 SMs, 4 GB). Measured with `bw.cu`:
+  180 GB/s DRAM read and 2.4 TFLOP/s fp32 FMA.
+- CUDA 13.1 (`/usr/local/cuda`). The machine also has Ubuntu's CUDA 12.4 `nvcc` in
+  `/usr/bin`. Mixing the two fails to link, so the build uses full paths.
+- PyTorch 2.15.0+cpu for the CPU reference. PyTorch **2.14.1+cu130** in `.venv-cuda`, the
+  newest CUDA 13 wheel, for GPU timings.
+- The reference tokens for the gate always come from CPU fp32 HF.
+
+**Gate:**
+
+| check | result |
+|---|---|
+| GPT-2 fp32 vs HF | **PASS**, 32/32 on all prompts |
+| tiny-random-Llama vs HF | **PASS**, fp32 and int8 32/32 |
+| GPU tokens vs CPU engine tokens | identical 32/32 on every prompt for GPT-2 fp32, GPT-2 int8 and TinyLlama int8 |
+
+The last check confirms the GPU GQA/RoPE path, because CPU fp32 TinyLlama matches HF
+exactly.
+
+### GPT-2 124M on GPU (PyTorch timed on CUDA, fp32)
+
+| run | threads | prompt tok | TTFT C++ ms | TTFT torch ms | decode C++ tok/s | decode torch tok/s | match vs HF |
+|---|---|---|---|---|---|---|---|
+| m4_gpu_gpt2_fp32 | 1 | 6 | 4.1 | 6.2 | 286.8 | 174.2 | 32/32 |
+| m4_gpu_gpt2_fp32 | 1 | 33 | 9.6 | 8.0 | 286.3 | 173.7 | 32/32 |
+| m4_gpu_gpt2_fp32 | 1 | 117 | 20.1 | 14.0 | 252.7 | 169.0 | 32/32 |
+| m4_gpu_gpt2_int8 | 1 | 6 | 4.0 | 7.3 | 347.2 | 147.2 | 29/32 |
+| m4_gpu_gpt2_int8 | 1 | 33 | 8.9 | 8.8 | 383.4 | 174.3 | 17/32 |
+| m4_gpu_gpt2_int8 | 1 | 117 | 19.0 | 14.6 | 340.8 | 173.4 | 32/32 |
+
+### Tiny random LLaMA on GPU (gate only)
+
+| run | threads | prompt tok | TTFT C++ ms | TTFT torch ms | decode C++ tok/s | decode torch tok/s | match vs HF |
+|---|---|---|---|---|---|---|---|
+| m4_gpu_tiny_fp32 | 1 | 7 | 0.2 | - | 4118.5 | - | 32/32 |
+| m4_gpu_tiny_fp32 | 1 | 45 | 0.3 | - | 3852.1 | - | 32/32 |
+| m4_gpu_tiny_fp32 | 1 | 151 | 0.5 | - | 3187.9 | - | 32/32 |
+| m4_gpu_tiny_int8 | 1 | 7 | 0.2 | - | 4157.8 | - | 32/32 |
+| m4_gpu_tiny_int8 | 1 | 45 | 0.4 | - | 4210.6 | - | 32/32 |
+| m4_gpu_tiny_int8 | 1 | 151 | 0.5 | - | 3561.0 | - | 32/32 |
+
+### TinyLlama-1.1B on GPU: C++ int8 vs PyTorch **fp16**
+
+fp32 TinyLlama (4.4 GB) does not fit on the 4 GB card for either engine. C++ int8 uses
+2257.9 MB of GPU memory.
+
+| run | threads | prompt tok | TTFT C++ ms | TTFT torch ms | decode C++ tok/s | decode torch tok/s | match vs HF |
+|---|---|---|---|---|---|---|---|
+| m4_gpu_tinyllama_int8 | 1 | 7 | 28.7 | 419.9 | 65.0 | 56.9 | 32/32 |
+| m4_gpu_tinyllama_int8 | 1 | 45 | 87.6 | 459.8 | 60.5 | 49.5 | 18/32 |
+| m4_gpu_tinyllama_int8 | 1 | 151 | 280.6 | 1881.2 | 54.7 | 46.1 | 31/32 |
+
+**Caveat on the PyTorch fp16 TTFT column.** PyTorch's fp16 prefill is consistently slow on
+this card: 416–450 ms for 7 tokens over 6 repeated runs. The torch profiler shows 99% of the
+time in cuBLAS `volta_*_s884gemm_fp16*` tensor-core (HMMA) kernels, at about 2.8 ms per
+linear layer. The GTX 1650's TU117 chip is the Turing variant without tensor cores. So this
+column reflects how fp16 GEMM behaves on this particular GPU, not PyTorch-on-GPU in general.
+The decode columns (GEMV) do not have this problem.
+
+### What it took (nsys / isolated benchmarks)
+
+`nsys` needs its importer run by hand on this install:
+`/usr/lib/nsight-systems/host-linux-x64/QdstrmImporter -i x.qdstrm`.
+
+1. **First version.** It used a 64x64 tile GEMM (4x4 per thread) for every prefill. On the
+   6-token prompt the GEMM took 91.6% of the time, at 262 µs per call, because 58 of every 64
+   tile rows were zeros. Fix: a multi-row split-K matvec for M ≤ 8 rows. TTFT on 6 tokens went
+   from 13.4 to 3.9 ms.
+2. **117-token prefill stuck at about 28 ms** for both a 4x4 and an 8x8 per-thread GEMM.
+   - Raising split-K parallelism (28 to 448 blocks) did not help either.
+   - An isolated GEMM benchmark showed the kernel itself capped at about 1.0–1.2 TFLOP/s,
+     even at 1024³.
+   - `-Xptxas -v` reported a 256-byte stack frame: `acc[8][8]` had been moved to local
+     memory by a non-unrolled epilogue loop.
+   - Shared-memory stores of transposed A had a 16-way bank conflict (row stride of 64
+     floats).
+   - Fix: unrolled epilogue, +4 padding and `float4` global loads. The 1024³ GEMM went from
+     1.1 to 1.57 TFLOP/s.
+   - A sweep over the split-K block target (28, 56, 112, 224, 448) picked 112.
+3. **Attention** read one K row per thread, which is uncoalesced. Switching to one warp per
+   key took it from 6.9 to 2.95 ms per 117-token prefill.
+4. **Remaining gap.** PyTorch fp32 (cuBLAS) still wins GPT-2 prefill at 33 and 117 tokens
+   (14.0 vs 20.1 ms at 117). The GEMM is 74% of our prefill time at about 1.2 TFLOP/s.
+   Next steps would be double-buffered shared memory and larger tiles.
+5. **Decode.** GPT-2 fp32 decode is 252.7–286.8 tok/s, about 3.5 ms per token against a 2.8 ms
+   roofline (500 MB per token at 180 GB/s).
