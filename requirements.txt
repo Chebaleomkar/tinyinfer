@@ -1,0 +1,6 @@
+# Only for the benchmark harness and reference outputs; the engine itself needs none of these.
+torch
+transformers
+safetensors
+huggingface_hub
+matplotlib
